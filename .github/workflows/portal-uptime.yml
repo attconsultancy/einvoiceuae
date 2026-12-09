@@ -1,7 +1,9 @@
 # Outside check of the ATT client portal (9 Dec 2026). The server watches itself every 2 minutes, but if the whole
 # server is down nothing on it can raise the alarm, so GitHub checks it from outside every 5 minutes.
-# Alarm: this run FAILS, and GitHub emails the account that last changed this file (the owner). One alarm when the
-# portal goes down, a reminder every 2 hours while it stays down, and one "back up" run when it recovers.
+# Alarm: the run opens a GitHub issue in this repository that mentions @attconsultancy (GitHub emails the owner about
+# new issues and mentions, whoever started the run; 9 Dec 2026: a failed run alone emails only the person who started
+# it, and most runs are started by the chain below, i.e. by the bot). One issue when the portal goes down, a comment
+# every 2 hours while it stays down, and a "back up" comment that closes it. The run also fails, as before.
 # GitHub runs schedules late or skips them when busy, so each run also starts the next one about 5 minutes later
 # (workflow_dispatch, allowed from the workflow's own token); the schedule restarts the chain if it ever breaks.
 # State lives on the branch uptime-state (also a weekly heartbeat, so GitHub keeps the schedule on).
@@ -20,6 +22,7 @@ on:
 permissions:
   contents: write
   actions: write
+  issues: write
 
 concurrency:
   group: portal-uptime
@@ -77,6 +80,24 @@ jobs:
     name: "ALARM: account.attconsultancy.com is DOWN"
     runs-on: ubuntu-latest
     steps:
+      - name: Open (or update) the alarm issue, which emails the owner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          KIND: ${{ needs.check.outputs.result }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          when=$(TZ=Asia/Dubai date '+%Y-%m-%d %H:%M')
+          if [ "$KIND" = test ]; then
+            n=$(gh api "repos/$REPO/issues" -f title="TEST alarm: portal uptime check ($when UAE)" \
+              -f body="@attconsultancy This is only a TEST of the outside alarm for account.attconsultancy.com. If you got this email, the real alarm reaches you. Nothing is down. Run: $RUN" --jq .number)
+            gh api -X PATCH "repos/$REPO/issues/$n" -f state=closed >/dev/null
+          else
+            open=$(gh api "repos/$REPO/issues?state=open&per_page=50" --jq '[.[] | select(.title | startswith("Portal DOWN"))][0].number // empty')
+            msg="@attconsultancy account.attconsultancy.com is NOT answering from outside (3 tries, about 2 minutes), $when UAE time. Run: $RUN"
+            if [ -n "$open" ]; then gh api "repos/$REPO/issues/$open/comments" -f body="Still down. $msg" >/dev/null
+            else gh api "repos/$REPO/issues" -f title="Portal DOWN: account.attconsultancy.com ($when UAE)" -f body="$msg" >/dev/null; fi
+          fi
       - run: |
           echo "The ATT client portal did not answer from outside for about 2 minutes (3 tries)." | tee -a "$GITHUB_STEP_SUMMARY"
           echo "If this is a test (${{ needs.check.outputs.result }}), ignore it." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -88,6 +109,16 @@ jobs:
     name: "Portal is back UP (this red run is only the notice)"
     runs-on: ubuntu-latest
     steps:
+      - name: Close the alarm issue with a "back up" comment (emails the owner)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          when=$(TZ=Asia/Dubai date '+%Y-%m-%d %H:%M')
+          for n in $(gh api "repos/$REPO/issues?state=open&per_page=50" --jq '.[] | select(.title | startswith("Portal DOWN")) | .number'); do
+            gh api "repos/$REPO/issues/$n/comments" -f body="@attconsultancy account.attconsultancy.com answers again ($when UAE time)." >/dev/null
+            gh api -X PATCH "repos/$REPO/issues/$n" -f state=closed >/dev/null
+          done
       - run: |
           echo "account.attconsultancy.com answers again." | tee -a "$GITHUB_STEP_SUMMARY"
           exit 1
