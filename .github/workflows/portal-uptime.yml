@@ -1,0 +1,90 @@
+# Outside check of the ATT client portal (9 Dec 2026). The server watches itself every 2 minutes, but if the whole
+# server is down nothing on it can raise the alarm, so GitHub checks it from outside every 5 minutes.
+# Alarm: this run FAILS, and GitHub emails the account that last changed this file (the owner). One alarm when the
+# portal goes down, a reminder every 2 hours while it stays down, and one "back up" run when it recovers.
+# State lives on the branch uptime-state (also a weekly heartbeat, so GitHub keeps the schedule on).
+# Test the alarm by hand: Actions > portal-uptime > Run workflow, test = yes.
+name: portal-uptime
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      test:
+        description: 'Send a test alarm (yes/no)'
+        default: 'no'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: portal-uptime
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      result: ${{ steps.c.outputs.result }}
+    steps:
+      - id: c
+        name: Check the portal from outside
+        env:
+          TEST: ${{ github.event.inputs.test }}
+          REPO: ${{ github.repository }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          urls="https://account.attconsultancy.com/api/v1/health https://account.attconsultancy.com/login"
+          probe() { for u in $urls; do c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$u"); echo "$u $c"; [ "$c" = 200 ] || return 1; done; }
+          up=0
+          for i in 1 2 3; do if probe; then up=1; break; fi; sleep 40; done
+          [ "${TEST:-no}" = yes ] && up=0 && echo "TEST alarm requested"
+          now=$(date -u +%s)
+          git init -q s && cd s
+          git remote add o "https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+          if git fetch -q --depth 1 o uptime-state 2>/dev/null; then git checkout -q FETCH_HEAD; fi
+          state=$(cat state 2>/dev/null || echo "up 0 0 0")
+          read -r was since alerted beat <<< "$state"
+          result=ok; new="$was $since $alerted $beat"
+          if [ "$up" = 0 ]; then
+            if [ "$was" != down ]; then since=$now; fi
+            if [ "$was" != down ] || [ $((now - alerted)) -ge 7200 ]; then result=down; alerted=$now; fi
+            [ "${TEST:-no}" = yes ] && result=test
+            new="down $since $alerted $beat"
+            [ "$result" = test ] && new="$state"
+          else
+            [ "$was" = down ] && result=recovered
+            [ $((now - beat)) -ge 604800 ] && beat=$now
+            new="up 0 0 $beat"
+          fi
+          if [ "$new" != "$state" ]; then
+            echo "$new" > state
+            git add state && git -c user.name=portal-uptime -c user.email=noreply@attconsultancy.com commit -qm "uptime: $new" \
+              && git push -q o HEAD:refs/heads/uptime-state || echo "could not save state"
+          fi
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          echo "portal: $([ "$up" = 1 ] && echo UP || echo DOWN); result: $result" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  alarm:
+    needs: check
+    if: needs.check.outputs.result == 'down' || needs.check.outputs.result == 'test'
+    name: "ALARM: account.attconsultancy.com is DOWN"
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "The ATT client portal did not answer from outside for about 2 minutes (3 tries)." | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "If this is a test (${{ needs.check.outputs.result }}), ignore it." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+  recovered:
+    needs: check
+    if: needs.check.outputs.result == 'recovered'
+    name: "Portal is back UP (this red run is only the notice)"
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "account.attconsultancy.com answers again." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
