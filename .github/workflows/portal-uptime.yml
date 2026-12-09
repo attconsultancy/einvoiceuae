@@ -2,13 +2,15 @@
 # server is down nothing on it can raise the alarm, so GitHub checks it from outside every 5 minutes.
 # Alarm: this run FAILS, and GitHub emails the account that last changed this file (the owner). One alarm when the
 # portal goes down, a reminder every 2 hours while it stays down, and one "back up" run when it recovers.
+# GitHub runs schedules late or skips them when busy, so each run also starts the next one about 5 minutes later
+# (workflow_dispatch, allowed from the workflow's own token); the schedule restarts the chain if it ever breaks.
 # State lives on the branch uptime-state (also a weekly heartbeat, so GitHub keeps the schedule on).
 # Test the alarm by hand: Actions > portal-uptime > Run workflow, test = yes.
 name: portal-uptime
 
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
     inputs:
       test:
@@ -17,6 +19,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: portal-uptime
@@ -88,3 +91,20 @@ jobs:
       - run: |
           echo "account.attconsultancy.com answers again." | tee -a "$GITHUB_STEP_SUMMARY"
           exit 1
+
+  next:
+    needs: check
+    if: always() && github.event.inputs.test != 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Start the next check in about 5 minutes (one chain only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          sleep 270
+          # Another run already waiting or running (from the schedule) keeps the chain single.
+          n=$(gh api "repos/$REPO/actions/workflows/portal-uptime.yml/runs?status=queued" --jq '.total_count')
+          m=$(gh api "repos/$REPO/actions/workflows/portal-uptime.yml/runs?status=in_progress" --jq '.total_count')
+          if [ "$n" = 0 ] && [ "$m" -le 1 ]; then gh api -X POST "repos/$REPO/actions/workflows/portal-uptime.yml/dispatches" -f ref=main -f 'inputs[test]=no'; fi
